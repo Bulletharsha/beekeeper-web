@@ -147,7 +147,9 @@ function normalizeWav(input: ArrayBuffer): NormalizedWav | null {
 }
 
 function minDurationSec(text: string): number {
-  return Math.max(1.2, text.length * 0.04);
+  // Single-letter feedback segments legitimately render in under a second.
+  // A 1.2s floor retried most of them and burned scarce free-tier quota.
+  return Math.max(text.length <= 3 ? 0.35 : 0.8, text.length * 0.04);
 }
 
 // In-memory per-user rate limiter. Keep it below Groq's account-wide
