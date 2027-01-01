@@ -397,7 +397,7 @@ export function speakSegments(
         if (!isCurrent(gen)) return;
         const clipPromise =
           nextClip ??
-          fetchNarrationClip(segments[i], voice, cheerful, 1, gen, abort);
+          fetchNarrationClip(segments[i], voice, cheerful && i === 0, 1, gen, abort);
         nextClip = null;
         const clip = await clipPromise;
         if (!isCurrent(gen)) return;
@@ -410,7 +410,7 @@ export function speakSegments(
           nextClip = fetchNarrationClip(
             segments[i + 1],
             voice,
-            cheerful,
+            false,
             1,
             gen,
             abort,
