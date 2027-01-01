@@ -25,9 +25,10 @@ const ttsCache = new Map<string, string>(); // cacheKey -> object URL
 /** Set when the server reports 503 (no GROQ_API_KEY yet): skip Groq and
  *  go straight to system speech for the rest of this page load. */
 let groqKnownMissing = false;
+let groqCooldownUntil = 0;
 
 function cacheKey(text: string, voice: GroqVoiceId, cheerful: boolean): string {
-  return `${voice}|${cheerful ? 'c' : 'n'}|${text}`;
+  return `wav-v2|${voice}|${cheerful ? 'c' : 'n'}|${text}`;
 }
 
 export function getVoice(): GroqVoiceId {
@@ -105,6 +106,22 @@ async function wavSizeOk(blob: Blob): Promise<boolean> {
   }
 }
 
+/** Start playback only once the browser has decoded enough audio. Starting
+ *  a blob immediately can make iOS end playback at a buffer boundary. */
+async function playAudioElement(audio: HTMLAudioElement): Promise<void> {
+  audio.preload = 'auto';
+  if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
+    await new Promise<void>((resolve) => {
+      const done = () => resolve();
+      audio.addEventListener('canplaythrough', done, { once: true });
+      audio.addEventListener('error', done, { once: true });
+      setTimeout(done, 3000);
+      audio.load();
+    });
+  }
+  await audio.play();
+}
+
 function stopCurrent(): void {
   if (currentAudio) {
     currentAudio.pause();
@@ -147,10 +164,10 @@ export function speakText(text: string, cheerful = false, rate = NARRATION_RATE)
   if (cached) {
     const audio = new Audio(cached);
     currentAudio = audio;
-    audio.play().catch(() => speakWithFallback(text, rate));
+    void playAudioElement(audio).catch(() => speakWithFallback(text, rate));
     return;
   }
-  if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing) {
+  if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
     // Groq via edge function, in the background. Falls back to system
     // speech if the key isn't configured server-side yet.
     void fetchGroqNarration(text, voice, cheerful, key, rate, gen);
@@ -206,6 +223,11 @@ async function fetchGroqNarration(
       }
       if (!res.ok) {
         if (res.status === 503) groqKnownMissing = true; // no server key yet
+        if (res.status === 429 || res.status >= 500) {
+          // Do not make every answer wait on a provider that is currently
+          // rate-limited or down. System speech is immediate for a minute.
+          groqCooldownUntil = Date.now() + 60_000;
+        }
         throw new Error(`tts ${res.status}`);
       }
       const blob = await res.blob();
@@ -231,7 +253,7 @@ async function fetchGroqNarration(
       }
       const audio = new Audio(url);
       currentAudio = audio;
-      await audio.play().catch(() => speakWithFallback(text, rate));
+      await playAudioElement(audio).catch(() => speakWithFallback(text, rate));
       return;
     }
   } catch {
