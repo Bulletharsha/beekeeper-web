@@ -294,12 +294,12 @@ export class QuizEngine {
       // etymology is the pattern that unlocks families of words.
       const rule = entry.rule ? RULES[entry.rule] : null;
       const origin = !rule && entry.languageOrigin ? entry.languageOrigin : null;
-      const lesson = rule ?? (origin ? `This word comes from ${origin}.` : null);
+      const lesson = rule ?? (origin ? `From ${origin}:` : null);
       this.feedbackAudioReady = Promise.resolve(
         this.callbacks.speakText(
           lesson
-            ? `${this.pick(GENTLE_PHRASES)} ${lesson} The correct spelling is: ${spelledAloud(entry.spelling)}`
-            : `${this.pick(GENTLE_PHRASES)} The correct spelling is: ${spelledAloud(entry.spelling)}`,
+            ? `${lesson} ${spelledAloud(entry.spelling)}`
+            : `${this.pick(GENTLE_PHRASES)} ${spelledAloud(entry.spelling)}`,
         ),
       ).catch(() => {});
     }
@@ -353,19 +353,19 @@ export class QuizEngine {
     switch (kind) {
       case 'meaning':
         return entry.definition
-          ? `Meaning: ${entry.definition}`
+          ? entry.definition
           : 'No meaning listed for this word.';
       case 'sentence':
         return entry.example
-          ? `Sentence: ${entry.example}`
+          ? entry.example
           : 'No example sentence for this word.';
       case 'origin':
         return entry.languageOrigin
-          ? `Language of origin: ${entry.languageOrigin}`
+          ? `From ${entry.languageOrigin}.`
           : 'No origin listed for this word.';
       case 'kind':
         return entry.partOfSpeech
-          ? `Kind of word: ${entry.partOfSpeech}`
+          ? `It is a ${entry.partOfSpeech}.`
           : 'No word kind listed.';
     }
   }
@@ -399,12 +399,12 @@ export class QuizEngine {
       this.callbacks.speakText('Round over!');
     } else if (this.mainCorrect === this.mainAnswered) {
       this.callbacks.speakText(
-        `Perfect round! You spelled all ${this.mainAnswered} words right!`,
+        `Perfect round. All ${this.mainAnswered} right.`,
         true,
       );
     } else {
       this.callbacks.speakText(
-        `Round over! You got ${this.mainCorrect} out of ${this.mainAnswered} right. Great practicing!`,
+        `Round over. ${this.mainCorrect} out of ${this.mainAnswered} right.`,
       );
     }
     this.stage = 'done';

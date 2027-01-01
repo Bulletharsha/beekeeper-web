@@ -14,6 +14,7 @@ const CORS = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Access-Control-Expose-Headers': 'Retry-After, X-Beekeeper-TTS-Cache, X-Beekeeper-TTS-Version',
 };
 
 type NormalizedWav = {
@@ -152,6 +153,18 @@ function minDurationSec(text: string): number {
 // In-memory per-user rate limiter. Keep it below Groq's account-wide
 // 10 requests/minute so one device cannot consume the whole quota.
 const hits = new Map<string, number[]>();
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function retryAfterSec(detail: string): number {
+  const match = detail.match(/try again in (?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?/i);
+  if (!match) return 60;
+  const seconds = Number(match[1] ?? 0) * 60 + Number(match[2] ?? 0);
+  return Math.min(7200, Math.max(60, Math.ceil(seconds || 60)));
+}
+
 function rateLimited(userId: string): boolean {
   const now = Date.now();
   const fresh = (hits.get(userId) ?? []).filter((t) => now - t < 60_000);
@@ -174,9 +187,6 @@ serve(async (req) => {
   );
   const { data: { user } } = await supabase.auth.getUser();
   if (!user) return new Response('unauthorized', { status: 401, headers: CORS });
-  if (rateLimited(user.id)) {
-    return new Response('rate limited', { status: 429, headers: CORS });
-  }
 
   let payload: Record<string, unknown>;
   try {
@@ -193,6 +203,38 @@ serve(async (req) => {
   }
   const ttsSpeed = typeof speed === 'number' && speed >= 0.25 && speed <= 4 ? speed : 1;
   const input = cheerful ? `*cheerful* ${text}` : text;
+
+  // Shared family cache. Groq's free Orpheus allowance is only 3,600
+  // tokens/day for the whole organization, so a repeated preview, hint, or
+  // correction must never consume quota again on any device.
+  const cacheKey = `${await sha256Hex(
+    `${voice}|${ttsSpeed.toFixed(2)}|${cheerful ? 'c' : 'n'}|${text}`,
+  )}.wav`;
+  const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
+  const admin = serviceRoleKey
+    ? createClient(Deno.env.get('SUPABASE_URL')!, serviceRoleKey)
+    : null;
+  if (admin) {
+    const { data: cached } = await admin.storage.from('tts-cache').download(cacheKey);
+    if (cached) {
+      return new Response(await cached.arrayBuffer(), {
+        headers: {
+          ...CORS,
+          'Content-Type': 'audio/wav',
+          'Cache-Control': 'no-store',
+          'X-Beekeeper-TTS-Version': 'wav-normalized-v2',
+          'X-Beekeeper-TTS-Cache': 'hit',
+        },
+      });
+    }
+  }
+
+  if (rateLimited(user.id)) {
+    return new Response('rate limited', {
+      status: 429,
+      headers: { ...CORS, 'Retry-After': '60' },
+    });
+  }
 
   const fetchGroq = async (): Promise<
     | { ok: true; wav: NormalizedWav }
@@ -230,7 +272,12 @@ serve(async (req) => {
     console.error('groq tts failed', result.status, result.detail);
     return new Response('tts provider error', {
       status: result.status === 429 ? 429 : 502,
-      headers: CORS,
+      headers: {
+        ...CORS,
+        ...(result.status === 429
+          ? { 'Retry-After': String(retryAfterSec(result.detail)) }
+          : {}),
+      },
     });
   }
 
@@ -255,12 +302,24 @@ serve(async (req) => {
     textLength: text.length,
   });
 
+  if (admin) {
+    await admin.storage.createBucket('tts-cache', { public: false }).catch(() => null);
+    const { error: cacheError } = await admin.storage
+      .from('tts-cache')
+      .upload(cacheKey, result.wav.audio, {
+        contentType: 'audio/wav',
+        upsert: true,
+      });
+    if (cacheError) console.error('tts cache upload failed', cacheError.message);
+  }
+
   return new Response(result.wav.audio, {
     headers: {
       ...CORS,
       'Content-Type': 'audio/wav',
       'Cache-Control': 'no-store',
       'X-Beekeeper-TTS-Version': 'wav-normalized-v2',
+      'X-Beekeeper-TTS-Cache': 'miss',
     },
   });
 });

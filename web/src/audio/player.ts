@@ -30,7 +30,9 @@ const ttsCache = new Map<string, string>(); // cacheKey -> object URL
 /** Set when the server reports 503 (no GROQ_API_KEY yet): skip Groq and
  *  go straight to system speech for the rest of this page load. */
 let groqKnownMissing = false;
-let groqCooldownUntil = 0;
+const GROQ_COOLDOWN_KEY = 'beekeeper.groqCooldownUntil';
+const TTS_CACHE_INDEX_KEY = 'beekeeper.ttsCacheIndex';
+let groqCooldownUntil = Number(localStorage.getItem(GROQ_COOLDOWN_KEY) ?? 0) || 0;
 
 function cacheKey(
   text: string,
@@ -74,13 +76,13 @@ export function setVoice(v: GroqVoiceId): void {
 export function previewVoice(v: GroqVoiceId): void {
   setVoice(v);
   void speakText(
-    'Good try. The correct spelling is: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
+    'Correct spelling: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
   );
 }
 
 export function previewExplanationSpeed(): void {
   void speakText(
-    'Good try. The correct spelling is: P. H. O. T. O. S. Y. N. T. H. E. S. I. S. Round over. You got 8 out of 10 right.',
+    'Good try. Correct spelling: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
   );
 }
 
@@ -114,46 +116,49 @@ function isCurrent(gen: number): boolean {
 }
 
 
-/**
- * Minimum plausible WAV duration for a TTS text, in seconds. Groq audio
- * sometimes arrives truncated (the stream drops mid-response and
- * res.blob() silently accepts the partial file) — the last second or two
- * goes missing, which is exactly "skips the last 1-2 letters". Anything
- * shorter than this is treated as truncated: retry once, then fall back
- * to system speech rather than play a clipped utterance.
- */
-function minDurationSec(text: string): number {
-  // ~20 chars/sec is brisk narration; anything under this for the text
-  // length means the stream dropped mid-utterance.
-  return Math.max(1.5, text.length * 0.05);
-}
-
-/** Parse an audio blob's duration in seconds via metadata; null on failure.
- *  Also rejects blobs whose size doesn't match the WAV header — a truncated
- *  download keeps the original header (full duration) with partial audio,
- *  so duration alone can't catch it. */
-function audioDurationSec(url: string): Promise<number | null> {
-  return new Promise((resolve) => {
-    const audio = new Audio(url);
-    const done = (d: number | null) => resolve(d);
-    audio.addEventListener('loadedmetadata', () => {
-      done(Number.isFinite(audio.duration) ? audio.duration : null);
-    }, { once: true });
-    audio.addEventListener('error', () => done(null), { once: true });
-    setTimeout(() => done(null), 5000);
-  });
-}
-
-/** True when a WAV blob's size matches its RIFF header's declared size. */
-async function wavSizeOk(blob: Blob): Promise<boolean> {
+function persistentCacheIndex(): string[] {
   try {
-    const buf = await blob.slice(0, 44).arrayBuffer();
-    const v = new DataView(buf);
-    if (v.getUint32(0) !== 0x52494646) return false;
-    const declared = v.getUint32(4, true) + 8;
-    return blob.size >= declared - 1024;
+    const parsed = JSON.parse(localStorage.getItem(TTS_CACHE_INDEX_KEY) ?? '[]');
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string') : [];
   } catch {
-    return false;
+    return [];
+  }
+}
+
+function persistentCacheUrl(key: string): string {
+  return `https://beekeeper.local/tts/${encodeURIComponent(key)}`;
+}
+
+async function loadPersistentCache(key: string): Promise<string | null> {
+  if (!('caches' in window)) return null;
+  try {
+    const cache = await caches.open('beekeeper-tts-v1');
+    const response = await cache.match(persistentCacheUrl(key));
+    if (!response) return null;
+    const url = URL.createObjectURL(await response.blob());
+    ttsCache.set(key, url);
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+async function storePersistentCache(key: string, blob: Blob): Promise<void> {
+  try {
+    const index = persistentCacheIndex();
+    if (!index.includes(key)) {
+      index.push(key);
+      localStorage.setItem(TTS_CACHE_INDEX_KEY, JSON.stringify(index.slice(-500)));
+    }
+    if ('caches' in window) {
+      const cache = await caches.open('beekeeper-tts-v1');
+      await cache.put(
+        persistentCacheUrl(key),
+        new Response(blob, { headers: { 'Content-Type': 'audio/wav' } }),
+      );
+    }
+  } catch {
+    /* cache is an optimization, never a playback blocker */
   }
 }
 
@@ -233,6 +238,24 @@ export function speakText(
       if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
     });
   }
+  if (persistentCacheIndex().includes(key)) {
+    return loadPersistentCache(key).then(async (url) => {
+      if (!isCurrent(gen)) return;
+      if (url) {
+        const audio = new Audio(url);
+        currentAudio = audio;
+        await playAudioElement(audio, gen).catch(() => {
+          if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
+        });
+        return;
+      }
+      if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
+        await fetchGroqNarration(text, voice, cheerful, key, effectiveRate, gen);
+      } else if (isCurrent(gen)) {
+        speakWithFallback(text, effectiveRate);
+      }
+    });
+  }
   if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
     // Groq via edge function, in the background. Falls back to system
     // speech if the key isn't configured server-side yet.
@@ -281,52 +304,36 @@ async function fetchGroqNarration(
         body: JSON.stringify({ text, voice, cheerful, speed: rate }),
         signal: abort.signal,
       });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (isStale()) return;
-      let res = await doFetch(token);
-      if (res.status === 401 && supabase) {
-        // Token may have expired — refresh and retry once.
-        const { data } = await supabase.auth.refreshSession();
-        token = data.session?.access_token ?? null;
-        res = await doFetch(token);
-      }
-      if (!res.ok) {
-        if (res.status === 503) groqKnownMissing = true; // no server key yet
-        if (res.status === 429 || res.status >= 500) {
-          // Do not make every answer wait on a provider that is currently
-          // rate-limited or down. System speech is immediate for a minute.
-          groqCooldownUntil = Date.now() + 60_000;
-        }
-        throw new Error(`tts ${res.status}`);
-      }
-      const blob = await res.blob();
-      if (isStale()) return;
-      const url = URL.createObjectURL(blob);
-      // Two truncation checks: (1) blob size vs WAV header — catches a
-      // dropped stream that kept the original header; (2) duration vs
-      // text length — catches a complete-but-too-short render.
-      const sizeOk = await wavSizeOk(blob);
-      const dur = sizeOk ? await audioDurationSec(url) : null;
-      const minDur = minDurationSec(text);
-      const truncated = !sizeOk || (dur !== null && dur < minDur);
-      if (truncated) {
-        URL.revokeObjectURL(url);
-        // Retry once, then fall back to system speech.
-        if (attempt === 0) continue;
-        throw new Error('tts truncated');
-      }
-      ttsCache.set(key, url);
-      if (isStale()) {
-        URL.revokeObjectURL(url);
-        return;
-      }
-      const audio = new Audio(url);
-      currentAudio = audio;
-      await playAudioElement(audio, gen).catch(() => {
-        if (isCurrent(gen)) speakWithFallback(text, rate);
-      });
-      return;
+    if (isStale()) return;
+    let res = await doFetch(token);
+    if (res.status === 401 && supabase) {
+      const { data } = await supabase.auth.refreshSession();
+      token = data.session?.access_token ?? null;
+      res = await doFetch(token);
     }
+    if (!res.ok) {
+      if (res.status === 503) groqKnownMissing = true;
+      if (res.status === 429 || res.status >= 500) {
+        const retryAfter = Number(res.headers.get('Retry-After') ?? 60);
+        const cooldownSec = Math.min(7200, Math.max(60, retryAfter || 60));
+        groqCooldownUntil = Date.now() + cooldownSec * 1000;
+        localStorage.setItem(GROQ_COOLDOWN_KEY, String(groqCooldownUntil));
+      }
+      throw new Error(`tts ${res.status}`);
+    }
+    const blob = await res.blob();
+    // The edge function normalizes and duration-checks the WAV. The client
+    // used to reject and retry clips it merely thought were short, burning
+    // scarce Groq quota and then falling back to system speech.
+    await storePersistentCache(key, blob);
+    if (isStale()) return;
+    const url = URL.createObjectURL(blob);
+    ttsCache.set(key, url);
+    const audio = new Audio(url);
+    currentAudio = audio;
+    await playAudioElement(audio, gen).catch(() => {
+      if (isCurrent(gen)) speakWithFallback(text, rate);
+    });
   } catch {
     if (!isStale()) speakWithFallback(text, rate);
   } finally {
