@@ -39,6 +39,7 @@ export default function Quiz({ profile, onExit, resume }: Props) {
   const [ready, setReady] = useState(false);
   const [loadError, setLoadError] = useState(false);
   const [answer, setAnswer] = useState('');
+  const [feedbackPending, setFeedbackPending] = useState(false);
   const [, force] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -180,9 +181,7 @@ export default function Quiz({ profile, onExit, resume }: Props) {
           void setMeta(`beekeeper.levelUpdatedAt.${profile}`, Date.now());
         },
         playWord: (e) => playWordAudio(e.audioUrl, e.spelling),
-        speakText: (text, cheerful) => {
-          void speakText(text, cheerful);
-        },
+        speakText: (text, cheerful) => speakText(text, cheerful),
         stopAudio: () => stopAudio(),
       });
 
@@ -226,7 +225,21 @@ export default function Quiz({ profile, onExit, resume }: Props) {
       engine.answer = answer;
       engine.submit();
       setAnswer('');
-    } else if (engine.stage === 'feedback') {
+      if ((engine.stage as string) === 'feedback') {
+        // Feedback TTS can take a few seconds to arrive. Hold Next until it
+        // starts so the next word cannot race ahead of correct/wrong.
+        setFeedbackPending(true);
+        const ready = Promise.race([
+          engine.feedbackAudioReady,
+          new Promise<void>((resolve) => setTimeout(resolve, 8000)),
+        ]);
+        void ready.finally(() => {
+          if (engineRef.current === engine && engine.stage === 'feedback') {
+            setFeedbackPending(false);
+          }
+        });
+      }
+    } else if (engine.stage === 'feedback' && !feedbackPending) {
       engine.next();
     }
     refresh();
@@ -278,6 +291,7 @@ export default function Quiz({ profile, onExit, resume }: Props) {
           onClick={() => {
             engine.quit();
             stopAudio();
+            setFeedbackPending(false);
             onExit();
           }}
         >
@@ -333,8 +347,12 @@ export default function Quiz({ profile, onExit, resume }: Props) {
                 {engine.lastCorrect ? 'Correct! 🎉' : 'Not quite.'}
               </div>
               <div className="quiz-actions">
-                <button className="primary" onClick={() => onSubmit()}>
-                  Next
+                <button
+                  className="primary"
+                  onClick={() => onSubmit()}
+                  disabled={feedbackPending}
+                >
+                  {feedbackPending ? 'Listening…' : 'Next'}
                 </button>
               </div>
             </>

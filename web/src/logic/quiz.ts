@@ -42,7 +42,7 @@ export interface QuizCallbacks {
   /** Play the official pronunciation audio for a word (TTS fallback inside). */
   playWord(entry: WordEntry): void;
   /** Speak non-word narration; cheerful lifts the tone for praise. */
-  speakText(text: string, cheerful?: boolean): void;
+  speakText(text: string, cheerful?: boolean): void | Promise<void>;
   stopAudio(): void;
 }
 
@@ -127,6 +127,9 @@ export class QuizEngine {
   answer = '';
   /** Whether the last graded answer was correct (for feedback UI). */
   lastCorrect: boolean | null = null;
+  /** Resolves when feedback audio has started (or failed over), so the UI
+   *  does not offer Next before the child has heard correct/wrong. */
+  feedbackAudioReady: Promise<void> = Promise.resolve();
   private missed: WordEntry[] = [];
 
   constructor(
@@ -278,10 +281,12 @@ export class QuizEngine {
 
     if (correct) {
       // Spell it back too — hearing the correct spelling reinforces it.
-      this.callbacks.speakText(
-        `${this.pick(PRAISE_PHRASES)} ${spelledAloud(entry.spelling)}`,
-        true,
-      );
+      this.feedbackAudioReady = Promise.resolve(
+        this.callbacks.speakText(
+          `${this.pick(PRAISE_PHRASES)} ${spelledAloud(entry.spelling)}`,
+          true,
+        ),
+      ).catch(() => {});
     } else {
       // Learning mode: teach the transferable lesson behind the word, not
       // just the answer. Foundations words teach their spelling rule;
@@ -290,11 +295,13 @@ export class QuizEngine {
       const rule = entry.rule ? RULES[entry.rule] : null;
       const origin = !rule && entry.languageOrigin ? entry.languageOrigin : null;
       const lesson = rule ?? (origin ? `This word comes from ${origin}.` : null);
-      this.callbacks.speakText(
-        lesson
-          ? `${this.pick(GENTLE_PHRASES)} ${lesson} The correct spelling is: ${spelledAloud(entry.spelling)}`
-          : `${this.pick(GENTLE_PHRASES)} The correct spelling is: ${spelledAloud(entry.spelling)}`,
-      );
+      this.feedbackAudioReady = Promise.resolve(
+        this.callbacks.speakText(
+          lesson
+            ? `${this.pick(GENTLE_PHRASES)} ${lesson} The correct spelling is: ${spelledAloud(entry.spelling)}`
+            : `${this.pick(GENTLE_PHRASES)} The correct spelling is: ${spelledAloud(entry.spelling)}`,
+        ),
+      ).catch(() => {});
     }
     this.answer = '';
     this.stage = 'feedback';

@@ -54,11 +54,26 @@ export const NARRATION_RATE = 1.05;
 
 let currentAudio: HTMLAudioElement | null = null;
 /**
- * Monotonic generation: every speakText() bumps this. An async Groq fetch
- * that completes after a newer speakText() started is stale — it must not
- * play (it would talk over the new utterance).
+ * One generation counter for every sound the app makes: word pronunciation,
+ * hints, feedback, summaries, and explicit stops. The old counter covered
+ * narration only, so tapping Next played the next word without invalidating
+ * a feedback clip that was still being fetched. That clip then arrived and
+ * talked over the new word.
  */
-let speakGeneration = 0;
+let audioGeneration = 0;
+let activeNarrationAbort: AbortController | null = null;
+
+function beginAudio(): number {
+  const gen = ++audioGeneration;
+  activeNarrationAbort?.abort();
+  activeNarrationAbort = null;
+  stopCurrent();
+  return gen;
+}
+
+function isCurrent(gen: number): boolean {
+  return gen === audioGeneration;
+}
 
 /** Groq Orpheus speed for narration (10% up). Words stay untouched. */
 const GROQ_NARRATION_SPEED = 1.1;
@@ -108,7 +123,7 @@ async function wavSizeOk(blob: Blob): Promise<boolean> {
 
 /** Start playback only once the browser has decoded enough audio. Starting
  *  a blob immediately can make iOS end playback at a buffer boundary. */
-async function playAudioElement(audio: HTMLAudioElement): Promise<void> {
+async function playAudioElement(audio: HTMLAudioElement, gen: number): Promise<void> {
   audio.preload = 'auto';
   if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
     await new Promise<void>((resolve) => {
@@ -118,6 +133,13 @@ async function playAudioElement(audio: HTMLAudioElement): Promise<void> {
       setTimeout(done, 3000);
       audio.load();
     });
+  }
+  // Next, Quit, replay, or a hint may have superseded this clip while it was
+  // loading. Do not resurrect it after stopCurrent() paused it.
+  if (!isCurrent(gen) || currentAudio !== audio) {
+    audio.pause();
+    audio.currentTime = 0;
+    return;
   }
   await audio.play();
 }
@@ -137,16 +159,19 @@ function stopCurrent(): void {
   }
 }
 
-/** Play the official Scripps pronunciation MP3 for a word. */
-export function playWordAudio(audioUrl: string | undefined, spelling: string): void {
-  stopCurrent();
-  if (audioUrl) {
-    const audio = new Audio(audioUrl);
-    currentAudio = audio;
-    audio.play().catch(() => speakWithFallback(`The word is: ${spelling}`));
-  } else {
+/** Play the official Scripps pronunciation MP3 for a word. Starting a word
+ *  invalidates any feedback or hint audio still being prepared. */
+export function playWordAudio(audioUrl: string | undefined, spelling: string): Promise<void> {
+  const gen = beginAudio();
+  if (!audioUrl) {
     speakWithFallback(`The word is: ${spelling}`);
+    return Promise.resolve();
   }
+  const audio = new Audio(audioUrl);
+  currentAudio = audio;
+  return playAudioElement(audio, gen).catch(() => {
+    if (isCurrent(gen)) speakWithFallback(`The word is: ${spelling}`);
+  });
 }
 
 /** Narrate non-word text. Tries Groq Orpheus via our edge function first
@@ -155,25 +180,29 @@ export function playWordAudio(audioUrl: string | undefined, spelling: string): v
  *  synthesis — called SYNCHRONOUSLY. iOS Safari silently ignores
  *  speechSynthesis.speak() once the user-gesture call stack is gone, so
  *  no await may precede it on the fallback path. */
-export function speakText(text: string, cheerful = false, rate = NARRATION_RATE): void {
-  const gen = ++speakGeneration;
-  stopCurrent();
+export function speakText(
+  text: string,
+  cheerful = false,
+  rate = NARRATION_RATE,
+): Promise<void> {
+  const gen = beginAudio();
   const voice = getVoice();
   const key = cacheKey(text, voice, cheerful);
   const cached = ttsCache.get(key);
   if (cached) {
     const audio = new Audio(cached);
     currentAudio = audio;
-    void playAudioElement(audio).catch(() => speakWithFallback(text, rate));
-    return;
+    return playAudioElement(audio, gen).catch(() => {
+      if (isCurrent(gen)) speakWithFallback(text, rate);
+    });
   }
   if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
     // Groq via edge function, in the background. Falls back to system
     // speech if the key isn't configured server-side yet.
-    void fetchGroqNarration(text, voice, cheerful, key, rate, gen);
-    return;
+    return fetchGroqNarration(text, voice, cheerful, key, rate, gen);
   }
   speakWithFallback(text, rate);
+  return Promise.resolve();
 }
 
 /** Groq Orpheus narration (async by nature). Gets a fresh token (signing in
@@ -190,7 +219,9 @@ async function fetchGroqNarration(
   rate: number,
   gen: number,
 ): Promise<void> {
-  const isStale = () => gen !== speakGeneration;
+  const isStale = () => !isCurrent(gen);
+  const abort = new AbortController();
+  activeNarrationAbort = abort;
   try {
     let token: string | null = null;
     if (supabase) {
@@ -211,6 +242,7 @@ async function fetchGroqNarration(
           'Authorization': `Bearer ${t ?? SUPABASE_ANON_KEY}`,
         },
         body: JSON.stringify({ text, voice, cheerful, speed: GROQ_NARRATION_SPEED }),
+        signal: abort.signal,
       });
     for (let attempt = 0; attempt < 2; attempt++) {
       if (isStale()) return;
@@ -253,11 +285,15 @@ async function fetchGroqNarration(
       }
       const audio = new Audio(url);
       currentAudio = audio;
-      await playAudioElement(audio).catch(() => speakWithFallback(text, rate));
+      await playAudioElement(audio, gen).catch(() => {
+        if (isCurrent(gen)) speakWithFallback(text, rate);
+      });
       return;
     }
   } catch {
     if (!isStale()) speakWithFallback(text, rate);
+  } finally {
+    if (activeNarrationAbort === abort) activeNarrationAbort = null;
   }
 }
 
@@ -307,5 +343,5 @@ export function spelledAloud(spelling: string): string {
 }
 
 export function stopAudio(): void {
-  stopCurrent();
+  beginAudio();
 }
