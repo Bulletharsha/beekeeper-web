@@ -2,7 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import type { KidProfile } from '../App';
 import { KID_NAMES } from '../App';
 import { db, getMeta, setMeta, type WordRow } from '../db/database';
-import { getExplanationSpeed, playWordAudio, speakText, stopAudio } from '../audio/player';
+import {
+  getExplanationSpeed,
+  playWordAudio,
+  speakSegments,
+  speakText,
+  stopAudio,
+  warmNarrationSegments,
+} from '../audio/player';
 import { QuizEngine, hasSavedRound, clearSavedRound, type HintKind } from '../logic/quiz';
 import { KidsPolicy } from '../logic/policy';
 import type { GradeEvent, WordEntry, WordRecord } from '../logic/types';
@@ -181,7 +188,8 @@ export default function Quiz({ profile, onExit, resume }: Props) {
           void setMeta(`beekeeper.levelUpdatedAt.${profile}`, Date.now());
         },
         playWord: (e) => playWordAudio(e.audioUrl, e.spelling),
-        speakText: (text, cheerful) => speakText(text, cheerful),
+        speakText: (text, cheerful) =>
+          Array.isArray(text) ? speakSegments(text, cheerful) : speakText(text, cheerful),
         stopAudio: () => stopAudio(),
       });
 
@@ -202,6 +210,11 @@ export default function Quiz({ profile, onExit, resume }: Props) {
       engineRef.current = engine;
       setReady(true);
       beginRoundRef.current();
+      // Reusable letter clips make feedback nearly quota-free after the
+      // first pass for the selected voice.
+      void warmNarrationSegments(
+        'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((letter) => `${letter}.`),
+      );
       force((x) => x + 1);
     })();
     return () => {

@@ -75,15 +75,18 @@ export function setVoice(v: GroqVoiceId): void {
  *  sample hint so you can judge clarity. Tapping a voice IS selecting it. */
 export function previewVoice(v: GroqVoiceId): void {
   setVoice(v);
-  void speakText(
-    'Correct spelling: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
-  );
+  void speakSegments([
+    'Correct spelling:',
+    ...'PHOTOSYNTHESIS'.split('').map((letter) => `${letter}.`),
+  ]);
 }
 
 export function previewExplanationSpeed(): void {
-  void speakText(
-    'Good try. Correct spelling: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
-  );
+  void speakSegments([
+    'Good try.',
+    'Correct spelling:',
+    ...'PHOTOSYNTHESIS'.split('').map((letter) => `${letter}.`),
+  ]);
 }
 
 /** Default explanation speed. Feedback and summaries default slower than
@@ -164,7 +167,11 @@ async function storePersistentCache(key: string, blob: Blob): Promise<void> {
 
 /** Start playback only once the browser has decoded enough audio. Starting
  *  a blob immediately can make iOS end playback at a buffer boundary. */
-async function playAudioElement(audio: HTMLAudioElement, gen: number): Promise<void> {
+async function playAudioElement(
+  audio: HTMLAudioElement,
+  gen: number,
+  playbackRate = 1,
+): Promise<void> {
   audio.preload = 'auto';
   if (audio.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) {
     await new Promise<void>((resolve) => {
@@ -182,6 +189,8 @@ async function playAudioElement(audio: HTMLAudioElement, gen: number): Promise<v
     audio.currentTime = 0;
     return;
   }
+  audio.playbackRate = playbackRate;
+  audio.preservesPitch = true;
   await audio.play();
 }
 
@@ -215,73 +224,30 @@ export function playWordAudio(audioUrl: string | undefined, spelling: string): P
   });
 }
 
-/** Narrate non-word text. Tries Groq Orpheus via our edge function first
- *  (kids mode included — the function accepts our app's anon key and
- *  rate-limits; no sign-in needed), falling back to the browser's speech
- *  synthesis — called SYNCHRONOUSLY. iOS Safari silently ignores
- *  speechSynthesis.speak() once the user-gesture call stack is gone, so
- *  no await may precede it on the fallback path. */
-export function speakText(
-  text: string,
-  cheerful = false,
-  rate?: number,
-): Promise<void> {
-  const gen = beginAudio();
-  const effectiveRate = clampExplanationSpeed(rate ?? getExplanationSpeed());
-  const voice = getVoice();
-  const key = cacheKey(text, voice, cheerful, effectiveRate);
-  const cached = ttsCache.get(key);
-  if (cached) {
-    const audio = new Audio(cached);
-    currentAudio = audio;
-    return playAudioElement(audio, gen).catch(() => {
-      if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
-    });
-  }
-  if (persistentCacheIndex().includes(key)) {
-    return loadPersistentCache(key).then(async (url) => {
-      if (!isCurrent(gen)) return;
-      if (url) {
-        const audio = new Audio(url);
-        currentAudio = audio;
-        await playAudioElement(audio, gen).catch(() => {
-          if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
-        });
-        return;
-      }
-      if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
-        await fetchGroqNarration(text, voice, cheerful, key, effectiveRate, gen);
-      } else if (isCurrent(gen)) {
-        speakWithFallback(text, effectiveRate);
-      }
-    });
-  }
-  if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
-    // Groq via edge function, in the background. Falls back to system
-    // speech if the key isn't configured server-side yet.
-    return fetchGroqNarration(text, voice, cheerful, key, effectiveRate, gen);
-  }
-  speakWithFallback(text, effectiveRate);
-  return Promise.resolve();
-}
+type NarrationClip = { url: string; fromCache: boolean };
 
-/** Groq Orpheus narration (async by nature). Gets a fresh token (signing in
- *  anonymously if needed) rather than trusting the cached one, and retries
- *  once on 401 in case the session expired. Validates the WAV duration and
- *  retries once on truncation — a clipped utterance is worse than the
- *  system-voice fallback. Stale completions (a newer speakText superseded
- *  this one) never play. */
-async function fetchGroqNarration(
+/** Fetch one narration clip through memory, device, and shared server
+ *  caches before Groq. Always ask the edge function even during a Groq
+ *  cooldown: a shared-cache hit costs no quota and must still play in the
+ *  selected natural voice. */
+async function fetchNarrationClip(
   text: string,
   voice: GroqVoiceId,
   cheerful: boolean,
-  key: string,
-  rate: number,
+  speed: number,
   gen: number,
-): Promise<void> {
-  const isStale = () => !isCurrent(gen);
-  const abort = new AbortController();
-  activeNarrationAbort = abort;
+  abort: AbortController,
+): Promise<NarrationClip | null> {
+  const key = cacheKey(text, voice, cheerful, speed);
+  const memory = ttsCache.get(key);
+  if (memory) return { url: memory, fromCache: true };
+  if (persistentCacheIndex().includes(key)) {
+    const persistent = await loadPersistentCache(key);
+    if (persistent) return { url: persistent, fromCache: true };
+  }
+  if (!TTS_URL || !SUPABASE_ANON_KEY || groqKnownMissing || !isCurrent(gen)) {
+    return null;
+  }
   try {
     let token: string | null = null;
     if (supabase) {
@@ -292,19 +258,18 @@ async function fetchGroqNarration(
         token = anon.session?.access_token ?? null;
       }
     }
-    if (isStale()) return;
+    if (!isCurrent(gen)) return null;
     const doFetch = (t: string | null) =>
       fetch(TTS_URL as string, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'apikey': SUPABASE_ANON_KEY,
-          'Authorization': `Bearer ${t ?? SUPABASE_ANON_KEY}`,
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${t ?? SUPABASE_ANON_KEY}`,
         },
-        body: JSON.stringify({ text, voice, cheerful, speed: rate }),
+        body: JSON.stringify({ text, voice, cheerful, speed }),
         signal: abort.signal,
       });
-    if (isStale()) return;
     let res = await doFetch(token);
     if (res.status === 401 && supabase) {
       const { data } = await supabase.auth.refreshSession();
@@ -319,25 +284,174 @@ async function fetchGroqNarration(
         groqCooldownUntil = Date.now() + cooldownSec * 1000;
         localStorage.setItem(GROQ_COOLDOWN_KEY, String(groqCooldownUntil));
       }
-      throw new Error(`tts ${res.status}`);
+      return null;
     }
+    const fromCache = res.headers.get('X-Beekeeper-TTS-Cache') === 'hit';
     const blob = await res.blob();
-    // The edge function normalizes and duration-checks the WAV. The client
-    // used to reject and retry clips it merely thought were short, burning
-    // scarce Groq quota and then falling back to system speech.
     await storePersistentCache(key, blob);
-    if (isStale()) return;
     const url = URL.createObjectURL(blob);
     ttsCache.set(key, url);
-    const audio = new Audio(url);
+    return { url, fromCache };
+  } catch {
+    return null;
+  }
+}
+
+/** Narrate non-word text in the selected natural American voice. */
+export async function speakText(
+  text: string,
+  cheerful = false,
+  rate?: number,
+): Promise<void> {
+  const gen = beginAudio();
+  const effectiveRate = clampExplanationSpeed(rate ?? getExplanationSpeed());
+  const abort = new AbortController();
+  activeNarrationAbort = abort;
+  try {
+    const clip = await fetchNarrationClip(
+      text,
+      getVoice(),
+      cheerful,
+      effectiveRate,
+      gen,
+      abort,
+    );
+    if (!isCurrent(gen)) return;
+    if (!clip) {
+      speakWithFallback(text, effectiveRate);
+      return;
+    }
+    const audio = new Audio(clip.url);
     currentAudio = audio;
     await playAudioElement(audio, gen).catch(() => {
-      if (isCurrent(gen)) speakWithFallback(text, rate);
+      if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
     });
-  } catch {
-    if (!isStale()) speakWithFallback(text, rate);
   } finally {
     if (activeNarrationAbort === abort) activeNarrationAbort = null;
+  }
+}
+
+function waitForSegmentEnd(
+  audio: HTMLAudioElement,
+  gen: number,
+  playbackRate: number,
+): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (!done) {
+        done = true;
+        resolve();
+      }
+    };
+    audio.addEventListener('ended', finish, { once: true });
+    audio.addEventListener('error', finish, { once: true });
+    const check = () => {
+      if (done) return;
+      if (!isCurrent(gen) || currentAudio !== audio || audio.paused) {
+        finish();
+        return;
+      }
+      // Server clips carry 400 ms of appended silence. Trim most of it
+      // between segments so spelled letters stay clear without dragging.
+      if (Number.isFinite(audio.duration) && audio.duration > 0.5) {
+        if (audio.currentTime >= audio.duration - 0.32) {
+          audio.pause();
+          finish();
+          return;
+        }
+      }
+      setTimeout(check, 40);
+    };
+    setTimeout(check, 40);
+    setTimeout(finish, 20000 / playbackRate);
+  });
+}
+
+/**
+ * Speak reusable segments: praise/lesson plus one cached clip per letter.
+ * Groq's free allowance is only 3,600 tokens/day and Developer upgrades are
+ * currently unavailable, so a unique full-sentence render for every answer
+ * cannot be the design. Segments are generated once per voice at 1.0x,
+ * shared through the server cache, and played at the parent's speed.
+ * Resolves when the first segment starts, for the Next-button gate.
+ */
+export function speakSegments(
+  segments: string[],
+  cheerful = false,
+): Promise<void> {
+  const gen = beginAudio();
+  const rate = getExplanationSpeed();
+  const voice = getVoice();
+  const abort = new AbortController();
+  activeNarrationAbort = abort;
+  let resolveStarted: () => void = () => {};
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+
+  void (async () => {
+    try {
+      let nextClip: Promise<NarrationClip | null> | null = null;
+      for (let i = 0; i < segments.length; i++) {
+        if (!isCurrent(gen)) return;
+        const clipPromise =
+          nextClip ??
+          fetchNarrationClip(segments[i], voice, cheerful, 1, gen, abort);
+        nextClip = null;
+        const clip = await clipPromise;
+        if (!isCurrent(gen)) return;
+        if (!clip) {
+          speakWithFallback(segments.slice(i).join(' '), rate);
+          resolveStarted();
+          return;
+        }
+        if (i + 1 < segments.length) {
+          nextClip = fetchNarrationClip(
+            segments[i + 1],
+            voice,
+            cheerful,
+            1,
+            gen,
+            abort,
+          );
+        }
+        const audio = new Audio(clip.url);
+        currentAudio = audio;
+        try {
+          await playAudioElement(audio, gen, rate);
+        } catch {
+          if (isCurrent(gen)) {
+            speakWithFallback(segments.slice(i).join(' '), rate);
+          }
+          resolveStarted();
+          return;
+        }
+        resolveStarted();
+        await waitForSegmentEnd(audio, gen, rate);
+      }
+    } finally {
+      resolveStarted();
+      if (activeNarrationAbort === abort) activeNarrationAbort = null;
+    }
+  })();
+
+  return started;
+}
+
+/** Warm reusable segment clips in the background, respecting Groq's
+ *  10 requests/minute ceiling on cache misses. */
+export async function warmNarrationSegments(segments: string[]): Promise<void> {
+  const gen = audioGeneration;
+  const voice = getVoice();
+  const abort = new AbortController();
+  for (const segment of segments) {
+    if (gen !== audioGeneration || voice !== getVoice()) return;
+    const clip = await fetchNarrationClip(segment, voice, false, 1, gen, abort);
+    if (!clip) return;
+    if (!clip.fromCache) {
+      await new Promise((resolve) => setTimeout(resolve, 7000));
+    }
   }
 }
 

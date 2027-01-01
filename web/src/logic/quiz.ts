@@ -19,7 +19,7 @@
  *     for a perfect round.
  */
 
-import { isCorrect, spelledAloud } from './grading';
+import { isCorrect } from './grading';
 import { comfortMixing, nextWord, recentMissRules, resolvedLevel, stretchMixing } from './pool';
 import { KidsPolicy, starsFor } from './policy';
 import { RULES } from './types';
@@ -42,7 +42,7 @@ export interface QuizCallbacks {
   /** Play the official pronunciation audio for a word (TTS fallback inside). */
   playWord(entry: WordEntry): void;
   /** Speak non-word narration; cheerful lifts the tone for praise. */
-  speakText(text: string, cheerful?: boolean): void | Promise<void>;
+  speakText(text: string | string[], cheerful?: boolean): void | Promise<void>;
   stopAudio(): void;
 }
 
@@ -193,7 +193,7 @@ export class QuizEngine {
 
     if (queue.length === 0) {
       this.stage = 'done';
-      this.callbacks.speakText('No words to practice right now.');
+      this.callbacks.speakText(['No words to practice right now.']);
       return;
     }
     this.stage = 'asking';
@@ -283,7 +283,10 @@ export class QuizEngine {
       // Spell it back too — hearing the correct spelling reinforces it.
       this.feedbackAudioReady = Promise.resolve(
         this.callbacks.speakText(
-          `${this.pick(PRAISE_PHRASES)} ${spelledAloud(entry.spelling)}`,
+          [
+            this.pick(PRAISE_PHRASES),
+            ...entry.spelling.toUpperCase().split('').map((letter) => `${letter}.`),
+          ],
           true,
         ),
       ).catch(() => {});
@@ -296,11 +299,10 @@ export class QuizEngine {
       const origin = !rule && entry.languageOrigin ? entry.languageOrigin : null;
       const lesson = rule ?? (origin ? `From ${origin}:` : null);
       this.feedbackAudioReady = Promise.resolve(
-        this.callbacks.speakText(
-          lesson
-            ? `${lesson} ${spelledAloud(entry.spelling)}`
-            : `${this.pick(GENTLE_PHRASES)} ${spelledAloud(entry.spelling)}`,
-        ),
+        this.callbacks.speakText([
+          lesson ?? this.pick(GENTLE_PHRASES),
+          ...entry.spelling.toUpperCase().split('').map((letter) => `${letter}.`),
+        ]),
       ).catch(() => {});
     }
     this.answer = '';
@@ -399,13 +401,17 @@ export class QuizEngine {
       this.callbacks.speakText('Round over!');
     } else if (this.mainCorrect === this.mainAnswered) {
       this.callbacks.speakText(
-        `Perfect round. All ${this.mainAnswered} right.`,
+        ['Perfect round.', 'All', `${this.mainAnswered}.`, 'right.'],
         true,
       );
     } else {
-      this.callbacks.speakText(
-        `Round over. ${this.mainCorrect} out of ${this.mainAnswered} right.`,
-      );
+      this.callbacks.speakText([
+        'Round over.',
+        `${this.mainCorrect}.`,
+        'out of',
+        `${this.mainAnswered}.`,
+        'right.',
+      ]);
     }
     this.stage = 'done';
   }
