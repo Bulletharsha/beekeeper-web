@@ -21,14 +21,43 @@ export const GROQ_VOICES: { id: GroqVoiceId; label: string }[] = [
 
 const TTS_URL = SUPABASE_URL ? `${SUPABASE_URL}/functions/v1/tts` : null;
 const VOICE_KEY = 'beekeeper.voice';
+const SYSTEM_VOICE_KEY = 'beekeeper.systemVoiceURI';
+const EXPLANATION_SPEED_KEY = 'beekeeper.explanationSpeed';
+export const DEFAULT_EXPLANATION_SPEED = 0.82;
+export const MIN_EXPLANATION_SPEED = 0.6;
+export const MAX_EXPLANATION_SPEED = 1.2;
 const ttsCache = new Map<string, string>(); // cacheKey -> object URL
 /** Set when the server reports 503 (no GROQ_API_KEY yet): skip Groq and
  *  go straight to system speech for the rest of this page load. */
 let groqKnownMissing = false;
 let groqCooldownUntil = 0;
 
-function cacheKey(text: string, voice: GroqVoiceId, cheerful: boolean): string {
-  return `wav-v2|${voice}|${cheerful ? 'c' : 'n'}|${text}`;
+function cacheKey(
+  text: string,
+  voice: GroqVoiceId,
+  cheerful: boolean,
+  speed: number,
+): string {
+  return `wav-v3|${voice}|${speed.toFixed(2)}|${cheerful ? 'c' : 'n'}|${text}`;
+}
+
+function clampExplanationSpeed(speed: number): number {
+  if (!Number.isFinite(speed)) return DEFAULT_EXPLANATION_SPEED;
+  return Math.min(
+    MAX_EXPLANATION_SPEED,
+    Math.max(MIN_EXPLANATION_SPEED, Math.round(speed * 100) / 100),
+  );
+}
+
+export function getExplanationSpeed(): number {
+  const raw = Number(localStorage.getItem(EXPLANATION_SPEED_KEY));
+  return raw > 0 ? clampExplanationSpeed(raw) : DEFAULT_EXPLANATION_SPEED;
+}
+
+export function setExplanationSpeed(speed: number): number {
+  const clamped = clampExplanationSpeed(speed);
+  localStorage.setItem(EXPLANATION_SPEED_KEY, clamped.toFixed(2));
+  return clamped;
 }
 
 export function getVoice(): GroqVoiceId {
@@ -44,13 +73,22 @@ export function setVoice(v: GroqVoiceId): void {
  *  sample hint so you can judge clarity. Tapping a voice IS selecting it. */
 export function previewVoice(v: GroqVoiceId): void {
   setVoice(v);
-  speakText('The meaning of the word abaft is: toward the back of a ship.', false, 1.0);
+  void speakText(
+    'Good try. The correct spelling is: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
+  );
 }
 
-/** Narration speed: 10% faster than natural (1.0). Word pronunciations
- *  (playWordAudio) stay at natural speed — only the talking-around-it
- *  gets quicker. */
-export const NARRATION_RATE = 1.05;
+export function previewExplanationSpeed(): void {
+  void speakText(
+    'Good try. The correct spelling is: P. H. O. T. O. S. Y. N. T. H. E. S. I. S. Round over. You got 8 out of 10 right.',
+  );
+}
+
+/** Default explanation speed. Feedback and summaries default slower than
+ *  natural speech because spelled letters were unintelligible at 1.10x.
+ *  Parents can adjust this in 0.01 increments. Word pronunciations are
+ *  separate and stay at their recorded speed. */
+export const NARRATION_RATE = DEFAULT_EXPLANATION_SPEED;
 
 let currentAudio: HTMLAudioElement | null = null;
 /**
@@ -75,8 +113,6 @@ function isCurrent(gen: number): boolean {
   return gen === audioGeneration;
 }
 
-/** Groq Orpheus speed for narration (10% up). Words stay untouched. */
-const GROQ_NARRATION_SPEED = 1.1;
 
 /**
  * Minimum plausible WAV duration for a TTS text, in seconds. Groq audio
@@ -183,25 +219,26 @@ export function playWordAudio(audioUrl: string | undefined, spelling: string): P
 export function speakText(
   text: string,
   cheerful = false,
-  rate = NARRATION_RATE,
+  rate?: number,
 ): Promise<void> {
   const gen = beginAudio();
+  const effectiveRate = clampExplanationSpeed(rate ?? getExplanationSpeed());
   const voice = getVoice();
-  const key = cacheKey(text, voice, cheerful);
+  const key = cacheKey(text, voice, cheerful, effectiveRate);
   const cached = ttsCache.get(key);
   if (cached) {
     const audio = new Audio(cached);
     currentAudio = audio;
     return playAudioElement(audio, gen).catch(() => {
-      if (isCurrent(gen)) speakWithFallback(text, rate);
+      if (isCurrent(gen)) speakWithFallback(text, effectiveRate);
     });
   }
   if (TTS_URL && SUPABASE_ANON_KEY && !groqKnownMissing && Date.now() >= groqCooldownUntil) {
     // Groq via edge function, in the background. Falls back to system
     // speech if the key isn't configured server-side yet.
-    return fetchGroqNarration(text, voice, cheerful, key, rate, gen);
+    return fetchGroqNarration(text, voice, cheerful, key, effectiveRate, gen);
   }
-  speakWithFallback(text, rate);
+  speakWithFallback(text, effectiveRate);
   return Promise.resolve();
 }
 
@@ -241,7 +278,7 @@ async function fetchGroqNarration(
           'apikey': SUPABASE_ANON_KEY,
           'Authorization': `Bearer ${t ?? SUPABASE_ANON_KEY}`,
         },
-        body: JSON.stringify({ text, voice, cheerful, speed: GROQ_NARRATION_SPEED }),
+        body: JSON.stringify({ text, voice, cheerful, speed: rate }),
         signal: abort.signal,
       });
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -297,23 +334,80 @@ async function fetchGroqNarration(
   }
 }
 
-/** Best available system voice, picked once voices load. iOS Safari
- *  populates getVoices() asynchronously, so we (re)pick on voiceschanged.
- *  Without this the utterance gets whatever the default is — often the
- *  most robotic compact voice on the device. */
+export interface AmericanVoiceOption {
+  uri: string;
+  name: string;
+  lang: string;
+}
+
+const PREFERRED_AMERICAN_VOICES = [
+  'samantha',
+  'ava',
+  'allison',
+  'susan',
+  'jennifer',
+  'zira',
+  'aria',
+  'jenny',
+  'guy',
+  'christopher',
+  'eric',
+  'tom',
+  'alex',
+  'fred',
+];
+
+function americanVoices(): SpeechSynthesisVoice[] {
+  if (!('speechSynthesis' in window)) return [];
+  return window.speechSynthesis
+    .getVoices()
+    .filter((v) => v.lang?.toLowerCase().replace('_', '-') === 'en-us')
+    .sort((a, b) => {
+      const rank = (v: SpeechSynthesisVoice) => {
+        const name = v.name.toLowerCase();
+        const preferred = PREFERRED_AMERICAN_VOICES.findIndex((n) => name.includes(n));
+        return (preferred === -1 ? 100 : preferred) - (v.localService ? 0 : 0.5);
+      };
+      return rank(a) - rank(b) || a.name.localeCompare(b.name);
+    });
+}
+
+export function listAmericanVoices(): AmericanVoiceOption[] {
+  return americanVoices().map((v) => ({ uri: v.voiceURI, name: v.name, lang: v.lang }));
+}
+
+export function getSystemVoiceURI(): string {
+  return localStorage.getItem(SYSTEM_VOICE_KEY) ?? '';
+}
+
+export function setSystemVoiceURI(uri: string): void {
+  if (uri) localStorage.setItem(SYSTEM_VOICE_KEY, uri);
+  else localStorage.removeItem(SYSTEM_VOICE_KEY);
+  preferredVoice = null;
+}
+
+export function previewSystemVoice(uri: string): void {
+  setSystemVoiceURI(uri);
+  beginAudio();
+  speakWithFallback(
+    'Good try. The correct spelling is: P. H. O. T. O. S. Y. N. T. H. E. S. I. S.',
+    getExplanationSpeed(),
+  );
+}
+
+/** Best available American English system voice. The device language is
+ *  never allowed to choose the accent: only en-US voices are eligible, and
+ *  every utterance also declares lang="en-US". */
 let preferredVoice: SpeechSynthesisVoice | null = null;
 
 function pickVoice(): void {
-  if (!('speechSynthesis' in window)) return;
-  const voices = window.speechSynthesis.getVoices();
-  if (voices.length === 0) return;
-  preferredVoice =
-    voices.find((v) => v.lang === 'en-US' && /samantha/i.test(v.name)) ??
-    voices.find((v) => v.lang === 'en-US' && v.localService && /female/i.test(v.name)) ??
-    voices.find((v) => v.lang === 'en-US' && v.localService) ??
-    voices.find((v) => v.lang?.startsWith('en-US')) ??
-    voices.find((v) => v.lang?.startsWith('en')) ??
-    null;
+  const voices = americanVoices();
+  if (voices.length === 0) {
+    preferredVoice = null;
+    return;
+  }
+  const selectedURI = getSystemVoiceURI();
+  preferredVoice = voices.find((v) => v.voiceURI === selectedURI) ?? voices[0] ?? null;
 }
 
 if ('speechSynthesis' in window) {
@@ -321,18 +415,16 @@ if ('speechSynthesis' in window) {
   window.speechSynthesis.addEventListener('voiceschanged', pickVoice);
 }
 
-/** Offline / no-backend fallback: the browser's built-in speech. Must run
- *  synchronously inside the tap handler on iOS. */
-function speakWithFallback(text: string, rate = 0.95): void {
+/** Offline / no-backend fallback: American English browser speech. */
+function speakWithFallback(text: string, rate = DEFAULT_EXPLANATION_SPEED): void {
   if (!('speechSynthesis' in window)) return;
   const synth = window.speechSynthesis;
   const u = new SpeechSynthesisUtterance(text);
-  u.rate = rate;
-  if (!preferredVoice) pickVoice();
+  u.lang = 'en-US';
+  u.rate = clampExplanationSpeed(rate);
+  pickVoice();
   if (preferredVoice) u.voice = preferredVoice;
   synth.speak(u);
-  // iOS Safari sometimes parks speechSynthesis in a stuck paused state
-  // where speak() silently does nothing; resume() unsticks it.
   if (synth.paused) synth.resume();
 }
 

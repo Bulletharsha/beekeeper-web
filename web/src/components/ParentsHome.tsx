@@ -2,7 +2,21 @@ import { useEffect, useState } from 'react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase, isCloudConfigured } from '../lib/supabase';
 import { syncNow, pendingCount, lastSyncAt } from '../lib/sync';
-import { GROQ_VOICES, getVoice, previewVoice, type GroqVoiceId } from '../audio/player';
+import {
+  GROQ_VOICES,
+  MAX_EXPLANATION_SPEED,
+  MIN_EXPLANATION_SPEED,
+  getExplanationSpeed,
+  getSystemVoiceURI,
+  getVoice,
+  listAmericanVoices,
+  previewExplanationSpeed,
+  previewSystemVoice,
+  previewVoice,
+  setExplanationSpeed,
+  type AmericanVoiceOption,
+  type GroqVoiceId,
+} from '../audio/player';
 import { RULES, type RuleID } from '../logic/types';
 
 /** Example words per rule, so parents can reinforce at the dinner table. */
@@ -42,11 +56,37 @@ export default function ParentsHome({ session, onBack }: Props) {
   const [pending, setPending] = useState(0);
   const [lastSync, setLastSync] = useState<number | null>(null);
   const [voice, setVoiceState] = useState<GroqVoiceId>(() => getVoice());
+  const [explanationSpeed, setExplanationSpeedState] = useState(() =>
+    getExplanationSpeed(),
+  );
+  const [systemVoices, setSystemVoices] = useState<AmericanVoiceOption[]>(() =>
+    listAmericanVoices(),
+  );
+  const [systemVoiceURI, setSystemVoiceURIState] = useState(() =>
+    getSystemVoiceURI(),
+  );
 
   function pickVoice(v: GroqVoiceId) {
     setVoiceState(v);
     previewVoice(v);
   }
+
+  function changeExplanationSpeed(value: number) {
+    setExplanationSpeedState(setExplanationSpeed(value));
+  }
+
+  function pickSystemVoice(uri: string) {
+    setSystemVoiceURIState(uri);
+    previewSystemVoice(uri);
+  }
+
+  useEffect(() => {
+    if (!('speechSynthesis' in window)) return;
+    const refresh = () => setSystemVoices(listAmericanVoices());
+    refresh();
+    window.speechSynthesis.addEventListener('voiceschanged', refresh);
+    return () => window.speechSynthesis.removeEventListener('voiceschanged', refresh);
+  }, []);
 
   useEffect(() => {
     if (session) {
@@ -98,9 +138,12 @@ export default function ParentsHome({ session, onBack }: Props) {
       <h2>Parents</h2>
 
       <div className="card">
-        <h3>Narration voice</h3>
-        <p>Tap a voice to hear it — that's the one the kids will get.</p>
-        <div className="quiz-actions">
+        <h3>American narration voice</h3>
+        <p>
+          Natural American English is the primary voice. Tap a voice to hear
+          the correction spelling at the current explanation speed.
+        </p>
+        <div className="voice-grid">
           {GROQ_VOICES.map((v) => (
             <button
               key={v.id}
@@ -110,6 +153,53 @@ export default function ParentsHome({ session, onBack }: Props) {
               {v.label}
             </button>
           ))}
+        </div>
+
+        <div className="setting-block">
+          <label htmlFor="explanation-speed">
+            Explanation speed{' '}
+            <strong>{explanationSpeed.toFixed(2)}×</strong>
+          </label>
+          <input
+            id="explanation-speed"
+            type="range"
+            min={MIN_EXPLANATION_SPEED}
+            max={MAX_EXPLANATION_SPEED}
+            step={0.01}
+            value={explanationSpeed}
+            onChange={(e) => changeExplanationSpeed(Number(e.target.value))}
+          />
+          <div className="slider-labels">
+            <span>Slower</span>
+            <span>Faster</span>
+          </div>
+          <p className="setting-note">
+            Applies to corrections, spelled answers, hints, and round
+            summaries. Word pronunciations stay at their recorded speed.
+          </p>
+          <button className="secondary" onClick={previewExplanationSpeed}>
+            Preview explanation
+          </button>
+        </div>
+
+        <div className="setting-block">
+          <label htmlFor="system-voice">Backup American voice</label>
+          <select
+            id="system-voice"
+            value={systemVoiceURI}
+            onChange={(e) => pickSystemVoice(e.target.value)}
+          >
+            <option value="">Automatic best American English</option>
+            {systemVoices.map((v) => (
+              <option key={v.uri} value={v.uri}>
+                {v.name} (American English)
+              </option>
+            ))}
+          </select>
+          <p className="setting-note">
+            Used only if the natural voice is unavailable. The device system
+            language no longer chooses the accent.
+          </p>
         </div>
       </div>
 

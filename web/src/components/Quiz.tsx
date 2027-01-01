@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { KidProfile } from '../App';
 import { KID_NAMES } from '../App';
 import { db, getMeta, setMeta, type WordRow } from '../db/database';
-import { playWordAudio, speakText, stopAudio } from '../audio/player';
+import { getExplanationSpeed, playWordAudio, speakText, stopAudio } from '../audio/player';
 import { QuizEngine, hasSavedRound, clearSavedRound, type HintKind } from '../logic/quiz';
 import { KidsPolicy } from '../logic/policy';
 import type { GradeEvent, WordEntry, WordRecord } from '../logic/types';
@@ -313,8 +313,12 @@ export default function Quiz({ profile, onExit, resume }: Props) {
               <button
                 key={h.kind}
                 onClick={() => {
-                  // Hints read slower so young kids can follow.
-                  void speakText(engine.hintText(h.kind), false, 0.79);
+                  // Hints follow the parent speed setting, slightly slower.
+                  void speakText(
+                    engine.hintText(h.kind),
+                    false,
+                    Math.max(0.6, getExplanationSpeed() * 0.92),
+                  );
                 }}
               >
                 {h.label}

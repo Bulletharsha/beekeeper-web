@@ -420,3 +420,44 @@ button.secondary {
   outline: none;
   border-color: var(--accent);
 }
+
+.voice-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+.setting-block {
+  border-top: 1px solid #eee7da;
+  margin-top: 24px;
+  padding-top: 20px;
+}
+.setting-block label {
+  display: block;
+  font-weight: 600;
+  margin-bottom: 10px;
+}
+.setting-block input[type='range'] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.setting-block select {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: 1rem;
+  padding: 12px;
+  border: 2px solid #e2ddd2;
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--ink);
+}
+.slider-labels {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.setting-note {
+  color: var(--muted);
+  line-height: 1.45;
+}
