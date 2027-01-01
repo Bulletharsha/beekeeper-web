@@ -43,9 +43,8 @@ interface Props {
   onBack: () => void;
 }
 
-/** Parents area: family sync sign-in (magic link) and sync status.
- *  The 4-digit PIN stays a local UI gate; the magic link is the real
- *  authentication that unlocks cloud sync. */
+/** Parents area: voice settings, family sync sign-in (magic link), and
+ *  sync status. No local password gate by parent request. */
 export default function ParentsHome({ session, onBack }: Props) {
   const [email, setEmail] = useState('');
   const [sending, setSending] = useState(false);

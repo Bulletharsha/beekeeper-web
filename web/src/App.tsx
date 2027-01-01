@@ -5,7 +5,6 @@ import { db, ensureWordsSeeded } from './db/database';
 import { supabase } from './lib/supabase';
 import { syncNow } from './lib/sync';
 import ModePicker from './components/ModePicker';
-import PinGate from './components/PinGate';
 import ParentsHome from './components/ParentsHome';
 import KidHome from './components/KidHome';
 import Quiz from './components/Quiz';
@@ -13,7 +12,6 @@ import Quiz from './components/Quiz';
 export type KidProfile = 'arya' | 'anjali';
 export type Screen =
   | { name: 'mode' }
-  | { name: 'pin' }
   | { name: 'parents' }
   | { name: 'kid'; profile: KidProfile }
   | { name: 'quiz'; profile: KidProfile; resume?: boolean };
@@ -83,14 +81,8 @@ function App() {
       {screen.name === 'mode' && (
         <ModePicker
           onPick={(profile) =>
-            setScreen(profile === 'parents' ? { name: 'pin' } : { name: 'kid', profile })
+            setScreen(profile === 'parents' ? { name: 'parents' } : { name: 'kid', profile })
           }
-        />
-      )}
-      {screen.name === 'pin' && (
-        <PinGate
-          onBack={() => setScreen({ name: 'mode' })}
-          onUnlock={() => setScreen({ name: 'parents' })}
         />
       )}
       {screen.name === 'parents' && (
